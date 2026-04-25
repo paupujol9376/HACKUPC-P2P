@@ -57,37 +57,39 @@ class WorkloadDistributor:
         Calculates optimal split points and task payloads using hybrid PP/TP.
         """
         # Prioritize nodes with the largest VRAM for pipeline stages
-        available_nodes.sort(key=lambda n: n.vram_bytes, reverse=True)
+        remaining_nodes = sorted(available_nodes, key=lambda n: n.vram_bytes, reverse=True)
         
         subtasks = []
         current_layer_idx = 0
-        node_idx = 0
         
         # Calculate dynamic memory required for KV cache based on input shape
         kv_memory_req = batch_size * seq_len * self.kv_cache_size_per_token
 
         while current_layer_idx < len(self.layers):
-            if node_idx >= len(available_nodes):
+            if not remaining_nodes:
                 raise RuntimeError("Insufficient cluster VRAM to distribute the complete model.")
             
-            current_node = available_nodes[node_idx]
             accumulated_memory = 0
             layer_start = current_layer_idx
             
-            # Evaluate TP feasibility for the upcoming group of nodes
-            tp_nodes, tp_degree = self._calculate_tensor_parallel_split(available_nodes[node_idx:])
+            # Evaluate TP feasibility for the remaining nodes
+            tp_nodes, tp_degree = self._calculate_tensor_parallel_split(remaining_nodes)
             
             if tp_degree > 1:
-                # Combine VRAM across the TP group (simplified assumption of perfect load balancing)
-                available_vram = sum(n.vram_bytes for n in available_nodes if n.node_id in tp_nodes)
-                strategy = "tensor"
                 assigned_nodes = tp_nodes
-                node_idx += tp_degree
+                # Remove assigned nodes from remaining
+                used_nodes = [n for n in remaining_nodes if n.node_id in assigned_nodes]
+                for n in used_nodes:
+                    remaining_nodes.remove(n)
+                
+                # Combine VRAM across the TP group (simplified assumption of perfect load balancing)
+                available_vram = sum(n.vram_bytes for n in used_nodes)
+                strategy = "tensor"
             else:
+                current_node = remaining_nodes.pop(0)
                 available_vram = current_node.vram_bytes
                 strategy = "pipeline"
                 assigned_nodes = [current_node.node_id]
-                node_idx += 1
 
             # Accumulate sequential layers until the assigned node(s) VRAM is exhausted
             while current_layer_idx < len(self.layers):
