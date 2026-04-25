@@ -2,16 +2,15 @@ import hyperswarm from 'hyperswarm';
 import crypto from 'node:crypto';
 import b4a from 'b4a';
 import os from 'node:os';
-import { pipeline, env } from '@xenova/transformers';
+import readline from 'node:readline';
+import { pipeline, env } from '@huggingface/transformers';
 
-// 1. CONFIGURACIÓ TOTAL PER A SMOLLM A NODE.JS
+// 1. CONFIGURACIÓ DE L'ENTORN
 env.allowLocalModels = false;
 env.useBrowserCache = false;
-env.remoteHost = 'https://huggingface.co';
-env.remotePathTemplate = '{model}/resolve/{revision}/{file}';
 
 const swarm = new hyperswarm();
-const topic = crypto.createHash('sha256').update('hackupc-tether-smollm-2026').digest();
+const topic = crypto.createHash('sha256').update('hackupc-tether-final-2026').digest();
 const SECRET_KEY = 'tether-ultra-secure-key'; 
 swarm.join(topic, { server: true, client: true });
 
@@ -19,121 +18,123 @@ const mode = process.argv[2] || 'master';
 const nomPC = os.hostname();
 
 // ==========================================
-// LÒGICA DEL MASTER (ORQUESTRADOR)
+// LÒGICA DEL MASTER (ORQUESTRADOR INTERACTIU)
 // ==========================================
 if (mode === 'master') {
-    console.log(`\n🚀 [MASTER] "${nomPC}" orquestrant xarxa SmolLM2...`);
-    const clusterNodes = new Map(); 
-    let cuaDeTasques = [
-        { id: "task_1", prompt: "What is a peer-to-peer network?", mem: 0.3 },
-        { id: "task_2", prompt: "Explain the importance of data privacy.", mem: 0.3 }
-    ];
-    let assignacionsActives = new Map();
+    console.log(`\n🚀 [MASTER] "${nomPC}" orquestrant clúster P2P...`);
+    console.log(`📡 Esperant que un Worker es connecti per començar el xat...`);
+
+    const clusterNodes = new Map();
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+
+    // Funció per demanar input a l'usuari
+    const ferPreguntaAlTeclat = (peer) => {
+        rl.question('\n✍️  Escriu prompt per a la xarxa: ', (input) => {
+            if (!input.trim()) return ferPreguntaAlTeclat(peer);
+
+            const taskId = "task_" + Date.now();
+            // Generem signatura HMAC per a la integritat
+            const signatura = crypto.createHmac('sha256', SECRET_KEY).update(taskId).digest('hex');
+
+            const payload = {
+                type: 'ASSIGN_SHARD',
+                subtaskId: taskId,
+                prompt: input,
+                signature: signatura
+            };
+
+            peer.write(JSON.stringify(payload));
+            console.log(`➡️  Enviant a la xarxa P2P...`);
+        });
+    };
 
     swarm.on('connection', (peer) => {
-        peer.on('error', () => {}); 
+        peer.on('error', () => {});
         const peerId = b4a.toString(peer.remotePublicKey, 'hex').slice(0, 8);
 
         peer.on('data', (raw) => {
             try {
                 const msg = JSON.parse(raw.toString());
+
                 if (msg.type === 'NODE_CAPABILITIES') {
-                    clusterNodes.set(peerId, { name: msg.workerName, vram: msg.vram });
-                    console.log(`✅ [NODE] "${msg.workerName}" llast per calcular.`);
-                    repartirFeina(peer, peerId);
+                    clusterNodes.set(peerId, msg.workerName);
+                    console.log(`\n✅ [NODE] "${msg.workerName}" connectat i llest per calcular.`);
+                    ferPreguntaAlTeclat(peer);
                 }
+
                 if (msg.type === 'EXECUTION_COMPLETE') {
-                    console.log(`📩 [RESULTAT] Rebut de ${msg.workerName}:`);
-                    console.log(`💬 SmolLM2 diu: "${msg.result}"`);
-                    assignacionsActives.delete(peerId);
-                    repartirFeina(peer, peerId);
+                    console.log(`\n📩 [RESULTAT REBUT]`);
+                    console.log(`🤖 IA (${msg.workerName}): ${msg.result}`);
+                    // Tornem a demanar una pregunta un cop rebuda la resposta
+                    ferPreguntaAlTeclat(peer);
                 }
-            } catch (e) {}
+            } catch (e) {
+                console.error("❌ Error processant resposta.");
+            }
         });
 
         peer.on('close', () => {
-            const pendent = assignacionsActives.get(peerId);
-            if (pendent) {
-                cuaDeTasques.push(pendent.originalData);
-                assignacionsActives.delete(peerId);
-            }
+            console.log(`\n❌ Node desconnectat. Esperant nova connexió...`);
             clusterNodes.delete(peerId);
         });
     });
 
-    function repartirFeina(peer, peerId) {
-        if (cuaDeTasques.length === 0) return;
-        const task = cuaDeTasques[0];
-        cuaDeTasques.shift();
-        const signatura = crypto.createHmac('sha256', SECRET_KEY).update(task.id).digest('hex');
-        assignacionsActives.set(peerId, { id: task.id, originalData: task });
-
-        peer.write(JSON.stringify({
-            type: 'ASSIGN_SHARD',
-            subtaskId: task.id,
-            prompt: task.prompt,
-            signature: signatura
-        }));
-        console.log(`➡️  Enviant tasca intel·ligent a la malla...`);
-    }
-
 // ==========================================
-// LÒGICA DEL WORKER (SMOLLM ENGINE)
+// LÒGICA DEL WORKER (MOTOR IA SMOLLM2)
 // ==========================================
 } else {
-    console.log(`\n⚙️ [WORKER] "${nomPC}" preparant SmolLM2-135M...`);
-    
-    // Aquest model és més avançat que GPT-2 i entén instruccions
-    const modelID = 'onnx-community/SmolLM2-135M-Instruct'; 
-    
-    try {
-        console.log(`🧠 Carregant ${modelID} (aprox 360MB)...`);
-        const generator = await pipeline('text-generation', modelID);
-        console.log("🚀 SMOLLM LLEST. Esperant ordres P2P...");
+    console.log(`\n⚙️ [WORKER] "${nomPC}" preparant SmolLM2...`);
+    const modelID = 'HuggingFaceTB/SmolLM2-135M-Instruct';
 
-        swarm.on('connection', (peer) => {
-            peer.on('error', () => {}); 
+    (async () => {
+        try {
+            console.log(`🧠 Carregant ${modelID}...`);
+            const generator = await pipeline('text-generation', modelID);
+            console.log("🚀 IA LLESTA. Connectat a la malla i esperant ordres...");
 
-            peer.write(JSON.stringify({
-                type: 'NODE_CAPABILITIES',
-                workerName: nomPC,
-                vram: 4
-            }));
+            swarm.on('connection', (peer) => {
+                peer.on('error', () => {});
 
-            peer.on('data', async (raw) => {
-                try {
-                    const msg = JSON.parse(raw.toString());
-                    if (msg.type === 'ASSIGN_SHARD') {
-                        console.log(`[Worker] Generant resposta per a: ${msg.subtaskId}...`);
-                        
-                        // Format de xat per a SmolLM2
-                        const chatPrompt = `<|im_start|>user\n${msg.prompt}<|im_end|>\n<|im_start|>assistant\n`;
-                        
-                        const output = await generator(chatPrompt, { 
-                            max_new_tokens: 60,
-                            temperature: 0.7,
-                            do_sample: true,
-                            repetition_penalty: 1.2
-                        });
-                        
-                        // Netegem la resposta per treure el prompt del xat
-                        const fullText = output[0].generated_text;
-                        const parts = fullText.split('<|im_start|>assistant\n');
-                        const result = parts[parts.length - 1].trim();
-                        
-                        peer.write(JSON.stringify({
-                            type: 'EXECUTION_COMPLETE',
-                            subtaskId: msg.subtaskId,
-                            workerName: nomPC,
-                            result: result,
-                            signature: msg.signature
-                        }));
-                        console.log("✅ Resposta enviada al Master.");
+                // S'anuncia al Master
+                peer.write(JSON.stringify({
+                    type: 'NODE_CAPABILITIES',
+                    workerName: nomPC,
+                    vram: 4
+                }));
+
+                peer.on('data', async (raw) => {
+                    try {
+                        const msg = JSON.parse(raw.toString());
+                        if (msg.type === 'ASSIGN_SHARD') {
+                            console.log(`\n[Worker] Processant: "${msg.prompt}"`);
+
+                            const chatPrompt = `<|im_start|>user\n${msg.prompt}<|im_end|>\n<|im_start|>assistant\n`;
+                            
+                            const output = await generator(chatPrompt, { 
+                                max_new_tokens: 80,
+                                temperature: 0.7,
+                                do_sample: true
+                            });
+
+                            const fullText = output[0].generated_text;
+                            const result = fullText.split('<|im_start|>assistant\n')[1] || fullText;
+
+                            peer.write(JSON.stringify({
+                                type: 'EXECUTION_COMPLETE',
+                                subtaskId: msg.subtaskId,
+                                workerName: nomPC,
+                                result: result.trim(),
+                                signature: msg.signature
+                            }));
+                            console.log("✅ Resposta enviada.");
+                        }
+                    } catch (e) {
+                        console.error("❌ Error en la inferència.");
                     }
-                } catch (e) { console.error("Error en processar tasca:", e); }
+                });
             });
-        });
-    } catch (err) {
-        console.error("❌ Error carregant SmolLM2:", err.message);
-    }
+        } catch (err) {
+            console.error("❌ Error carregant el model:", err.message);
+        }
+    })();
 }
