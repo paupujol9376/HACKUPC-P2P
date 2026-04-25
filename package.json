@@ -19,6 +19,7 @@
     "make:linux": "electron-forge package && ./scripts/build-app-image.sh"
   },
   "dependencies": {
+    "b4a": "^1.8.0",
     "corestore": "^7.9.1",
     "hyperswarm": "^4.17.0",
     "paparam": "^1.10.0",

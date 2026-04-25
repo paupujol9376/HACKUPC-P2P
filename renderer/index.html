@@ -1,48 +1,28 @@
-<!doctype html>
+<!DOCTYPE html>
 <html>
-  <head>
-    <meta charset="UTF-8" />
-    <title>Hello Pear</title>
-    <style>
-      body {
-        font-family:
-          -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-        display: flex;
-        justify-content: center;
-        align-items: center;
-        height: 100vh;
-        margin: 0;
-        background: linear-gradient(135deg, #21c437 0%, #0e4f15 100%);
-        color: white;
-      }
-      h1 {
-        font-size: 48px;
-        text-shadow: 2px 2px 4px rgba(0, 0, 0, 0.3);
-      }
-      #update-btn {
-        display: none;
-        margin-top: 20px;
-        padding: 12px 24px;
-        font-size: 18px;
-        border: 2px solid white;
-        border-radius: 8px;
-        background: green;
-        color: white;
-        cursor: pointer;
-      }
-      #update-btn:hover {
-        background: greenyellow;
-      }
-      .container {
-        text-align: center;
-      }
-    </style>
-  </head>
-  <body>
-    <div class="container">
-      <h1 id="v">v</h1>
-      <button id="update-btn">Apply update</button>
-    </div>
-    <script type="module" src="app.js"></script>
-  </body>
+<head>
+  <meta charset="utf-8">
+  <title>P2P Test - HackUPC</title>
+  <style>
+    body { font-family: sans-serif; background: #121212; color: white; padding: 20px; }
+    .status-card { background: #1e1e1e; padding: 15px; border-left: 5px solid #4CAF50; margin-bottom: 20px; }
+    #logs { background: #000; color: #0f0; padding: 15px; border-radius: 5px; height: 250px; overflow-y: auto; font-family: monospace; font-size: 13px; }
+    button { background: #4CAF50; color: white; border: none; padding: 10px 20px; border-radius: 5px; cursor: pointer; width: 100%; font-weight: bold; }
+    button:hover { background: #45a049; }
+  </style>
+</head>
+<body>
+  <h2>🍐 Nodo P2P de la HackUPC</h2>
+  
+  <div class="status-card">
+    <strong>Estado:</strong> <span id="status">Buscando pares...</span>
+  </div>
+
+  <button id="testBtn">Enviar "Tasca de Prueba" a la Red</button>
+
+  <h4>Consola de red:</h4>
+  <div id="logs">> Esperando inicio...</div>
+
+  <script type="module" src="./app.js"></script>
+</body>
 </html>
