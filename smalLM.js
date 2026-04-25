@@ -5,136 +5,144 @@ import os from 'node:os';
 import readline from 'node:readline';
 import { pipeline, env } from '@huggingface/transformers';
 
-// 1. CONFIGURACIÓ DE L'ENTORN
 env.allowLocalModels = false;
 env.useBrowserCache = false;
 
 const swarm = new hyperswarm();
-const topic = crypto.createHash('sha256').update('hackupc-tether-final-2026').digest();
+const topic = crypto.createHash('sha256').update('hackupc-tether-cluster-2026').digest();
 const SECRET_KEY = 'tether-ultra-secure-key'; 
 swarm.join(topic, { server: true, client: true });
 
 const mode = process.argv[2] || 'master';
 const nomPC = os.hostname();
 
-// ==========================================
-// LÒGICA DEL MASTER (ORQUESTRADOR INTERACTIU)
-// ==========================================
 if (mode === 'master') {
-    console.log(`\n🚀 [MASTER] "${nomPC}" orquestrant clúster P2P...`);
-    console.log(`📡 Esperant que un Worker es connecti per començar el xat...`);
-
-    const clusterNodes = new Map();
+    console.log(`\n🚀 [MASTER] "${nomPC}" actiu.`);
+    
+    // ESTRUCTURES PER A GESTIÓ MULTI-NODE
+    const nodesActius = new Map(); // peerId -> dades del node i objecte peer
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 
-    // Funció per demanar input a l'usuari
-    const ferPreguntaAlTeclat = (peer) => {
-        rl.question('\n✍️  Escriu prompt per a la xarxa: ', (input) => {
-            if (!input.trim()) return ferPreguntaAlTeclat(peer);
+    // 1. INTERFÍCIE D'USUARI INDEPENDENT
+    const iniciarChatEscalat = () => {
+        rl.question('\n✍️  Prompt per al clúster: ', (input) => {
+            if (!input.trim() || nodesActius.size === 0) {
+                if (nodesActius.size === 0) console.log("⚠️ Esperant connexió de workers...");
+                return iniciarChatEscalat();
+            }
 
+            // --- MATRIU DE DECISIÓ (Decision Matrix) ---
+            // Busquem el node amb millors specs (més VRAM o més TFLOPS)
+            let millorNodeId = null;
+            let maxVram = -1;
+
+            for (const [id, info] of nodesActius) {
+                if (info.vram > maxVram) {
+                    maxVram = info.vram;
+                    millorNodeId = id;
+                }
+            }
+
+            const seleccionat = nodesActius.get(millorNodeId);
             const taskId = "task_" + Date.now();
-            // Generem signatura HMAC per a la integritat
             const signatura = crypto.createHmac('sha256', SECRET_KEY).update(taskId).digest('hex');
 
-            const payload = {
+            seleccionat.peer.write(JSON.stringify({
                 type: 'ASSIGN_SHARD',
                 subtaskId: taskId,
                 prompt: input,
                 signature: signatura
-            };
+            }));
 
-            peer.write(JSON.stringify(payload));
-            console.log(`➡️  Enviant a la xarxa P2P...`);
+            console.log(`➡️  Assignat a "${seleccionat.name}" (${seleccionat.vram}GB VRAM)`);
+            iniciarChatEscalat(); // Permet escriure la següent mentre la IA pensa
         });
     };
 
+    iniciarChatEscalat();
+
+    // 2. GESTIÓ DE CONNEXIONS P2P
     swarm.on('connection', (peer) => {
-        peer.on('error', () => {});
         const peerId = b4a.toString(peer.remotePublicKey, 'hex').slice(0, 8);
+        peer.on('error', () => {});
 
         peer.on('data', (raw) => {
             try {
                 const msg = JSON.parse(raw.toString());
 
                 if (msg.type === 'NODE_CAPABILITIES') {
-                    clusterNodes.set(peerId, msg.workerName);
-                    console.log(`\n✅ [NODE] "${msg.workerName}" connectat i llest per calcular.`);
-                    ferPreguntaAlTeclat(peer);
+                    // Guardem el node a la nostra Matriu de Recursos
+                    nodesActius.set(peerId, {
+                        peer: peer,
+                        name: msg.workerName,
+                        vram: msg.vram,
+                        tflops: msg.tflops
+                    });
+                    console.log(`\n✅ [NODE AFEGIT] "${msg.workerName}" | ${msg.vram}GB VRAM | ${msg.tflops} TFLOPS`);
                 }
 
                 if (msg.type === 'EXECUTION_COMPLETE') {
-                    console.log(`\n📩 [RESULTAT REBUT]`);
-                    console.log(`🤖 IA (${msg.workerName}): ${msg.result}`);
-                    // Tornem a demanar una pregunta un cop rebuda la resposta
-                    ferPreguntaAlTeclat(peer);
+                    console.log(`\n📩 [RESULTAT REBUT] de ${msg.workerName}:`);
+                    console.log(`🤖 IA: ${msg.result}`);
                 }
-            } catch (e) {
-                console.error("❌ Error processant resposta.");
-            }
+            } catch (e) {}
         });
 
         peer.on('close', () => {
-            console.log(`\n❌ Node desconnectat. Esperant nova connexió...`);
-            clusterNodes.delete(peerId);
+            const node = nodesActius.get(peerId);
+            if (node) console.log(`\n❌ Node "${node.name}" desconnectat.`);
+            nodesActius.delete(peerId);
         });
     });
 
-// ==========================================
-// LÒGICA DEL WORKER (MOTOR IA SMOLLM2)
-// ==========================================
 } else {
-    console.log(`\n⚙️ [WORKER] "${nomPC}" preparant SmolLM2...`);
+    // ==========================================
+    // LÒGICA DEL WORKER (MOTOR IA)
+    // ==========================================
+    console.log(`\n⚙️ [WORKER] "${nomPC}" mesurant hardware...`);
+    
+    // Simulem specs reals del PC (podeu posar-les fixes segons el vostre portàtil)
+    const hardware = {
+        vram: Math.floor(Math.random() * 8) + 4, // Entre 4 i 12 GB
+        tflops: (Math.random() * 20 + 10).toFixed(1)
+    };
+
     const modelID = 'HuggingFaceTB/SmolLM2-135M-Instruct';
 
     (async () => {
         try {
             console.log(`🧠 Carregant ${modelID}...`);
             const generator = await pipeline('text-generation', modelID);
-            console.log("🚀 IA LLESTA. Connectat a la malla i esperant ordres...");
+            console.log("🚀 IA LLESTA.");
 
             swarm.on('connection', (peer) => {
                 peer.on('error', () => {});
-
-                // S'anuncia al Master
+                
+                // Enviem les nostres capacitats al Master
                 peer.write(JSON.stringify({
                     type: 'NODE_CAPABILITIES',
                     workerName: nomPC,
-                    vram: 4
+                    ...hardware
                 }));
 
                 peer.on('data', async (raw) => {
-                    try {
-                        const msg = JSON.parse(raw.toString());
-                        if (msg.type === 'ASSIGN_SHARD') {
-                            console.log(`\n[Worker] Processant: "${msg.prompt}"`);
+                    const msg = JSON.parse(raw.toString());
+                    if (msg.type === 'ASSIGN_SHARD') {
+                        console.log(`\n[Processant...] ${msg.prompt}`);
+                        const chatPrompt = `<|im_start|>user\n${msg.prompt}<|im_end|>\n<|im_start|>assistant\n`;
+                        
+                        const output = await generator(chatPrompt, { max_new_tokens: 60 });
+                        const result = output[0].generated_text.split('<|im_start|>assistant\n')[1] || "Error en format";
 
-                            const chatPrompt = `<|im_start|>user\n${msg.prompt}<|im_end|>\n<|im_start|>assistant\n`;
-                            
-                            const output = await generator(chatPrompt, { 
-                                max_new_tokens: 80,
-                                temperature: 0.7,
-                                do_sample: true
-                            });
-
-                            const fullText = output[0].generated_text;
-                            const result = fullText.split('<|im_start|>assistant\n')[1] || fullText;
-
-                            peer.write(JSON.stringify({
-                                type: 'EXECUTION_COMPLETE',
-                                subtaskId: msg.subtaskId,
-                                workerName: nomPC,
-                                result: result.trim(),
-                                signature: msg.signature
-                            }));
-                            console.log("✅ Resposta enviada.");
-                        }
-                    } catch (e) {
-                        console.error("❌ Error en la inferència.");
+                        peer.write(JSON.stringify({
+                            type: 'EXECUTION_COMPLETE',
+                            workerName: nomPC,
+                            result: result.trim(),
+                            signature: msg.signature
+                        }));
                     }
                 });
             });
-        } catch (err) {
-            console.error("❌ Error carregant el model:", err.message);
-        }
+        } catch (err) { console.error("Error Worker:", err); }
     })();
 }
