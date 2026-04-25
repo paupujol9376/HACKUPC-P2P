@@ -1,37 +1,3 @@
-/**
- * smal.js — P2P SmolLM2 Cluster Orchestrator
- *
- * Architecture:
- *   master  → pure P2P SERVER. Workers connect to it, never to each other.
- *             Reads prompts from stdin, dispatches tasks Round Robin across
- *             all free workers in parallel, auto-retries on disconnect.
- *   worker  → pure P2P CLIENT. Connects only to the master (not to other
- *             workers). Runs SmolLM2 inference and reports results.
- *
- * Run:
- *   node smal.js master    → interactive orchestrator
- *   node smal.js worker    → SmolLM2 inference node
- *
- * ── Key fixes vs previous version ──────────────────────────────────────────
- *  1. Master uses { server: true,  client: false } — pure server.
- *     Workers use { server: false, client: true  } — pure clients.
- *     → Prevents Hyperswarm from forming worker↔worker mesh connections
- *       that caused worker #2's NODE_CAPABILITIES to land on worker #1
- *       instead of the master (worker #1 silently ignored it).
- *
- *  2. Master sends MASTER_HELLO immediately on every new connection.
- *     Workers ONLY send NODE_CAPABILITIES in response to MASTER_HELLO.
- *     → Workers can safely ignore or close non-master connections.
- *
- *  3. Each worker tracks its own active task; on disconnect the master
- *     re-queues the in-flight task automatically.
- *
- *  4. Worker name includes process.pid so two workers on the same host
- *     are always distinguishable in logs and the registry.
- *
- *  5. NDJSON framing prevents JSON parse errors from TCP chunk splits.
- */
-
 import hyperswarm from 'hyperswarm';
 import crypto     from 'node:crypto';
 import b4a        from 'b4a';
@@ -39,7 +5,7 @@ import os         from 'node:os';
 import readline   from 'node:readline';
 import { pipeline, env } from '@huggingface/transformers';
 
-// ─── Environment ─────────────────────────────────────────────────────────────
+// ─── Configuració de l'Entorn ───────────────────────────────────────────────
 env.allowLocalModels = false;
 env.useBrowserCache  = false;
 
@@ -47,40 +13,33 @@ const SECRET_KEY  = 'tether-ultra-secure-key';
 const nomPC       = os.hostname();
 const mode        = process.argv[2] || 'master';
 
-// ─── Shared topic ────────────────────────────────────────────────────────────
+// ─── Tòpic de xarxa P2P ──────────────────────────────────────────────────────
 function makeTopic() {
     return crypto.createHash('sha256').update('hackupc-tether-final-2026').digest();
 }
 
-// ─── NDJSON helpers ──────────────────────────────────────────────────────────
+// ─── Helpers NDJSON (Evita errors de trames tallades) ────────────────────────
 function writeJSON(peer, obj) {
     try {
         peer.write(JSON.stringify(obj) + '\n');
-    } catch (err) {
-        // peer may have closed between selection and write — caller handles
-        throw err;
-    }
+    } catch (err) { /* Socket tancat */ }
 }
 
-/**
- * Stateful NDJSON parser: accumulates bytes across TCP segments and calls
- * onMessage(obj) exactly once per complete JSON line.
- */
 function makeNDJSONParser(onMessage) {
     let buf = '';
     return (rawChunk) => {
         buf += rawChunk.toString('utf8');
         const lines = buf.split('\n');
-        buf = lines.pop();                  // keep trailing incomplete fragment
+        buf = lines.pop();
         for (const line of lines) {
             const t = line.trim();
             if (!t) continue;
-            try { onMessage(JSON.parse(t)); } catch { /* drop malformed */ }
+            try { onMessage(JSON.parse(t)); } catch { }
         }
     };
 }
 
-// ─── HMAC helpers ────────────────────────────────────────────────────────────
+// ─── Seguretat HMAC ──────────────────────────────────────────────────────────
 function signTask(taskId) {
     return crypto.createHmac('sha256', SECRET_KEY).update(taskId).digest('hex');
 }
@@ -88,240 +47,233 @@ function signTask(taskId) {
 function verifyTask(taskId, sig) {
     const expected = signTask(taskId);
     try {
-        return crypto.timingSafeEqual(
-            Buffer.from(sig,      'hex'),
-            Buffer.from(expected, 'hex')
-        );
+        return crypto.timingSafeEqual(Buffer.from(sig, 'hex'), Buffer.from(expected, 'hex'));
     } catch { return false; }
 }
 
-// ─── Peer ID helper ──────────────────────────────────────────────────────────
 function peerShortId(publicKey) {
     return b4a.toString(publicKey, 'hex').slice(0, 8);
 }
 
+// ─── Estratègia de particionament ────────────────────────────────────────────
+/**
+ * Divideix la feina de generació de text entre N workers.
+ *
+ * Estratègia: Parallel Speculative Sampling
+ *   - Cada worker rep el mateix prompt però una "shard" independent:
+ *       · temperatures i seeds únics per a variabilitat
+ *       · max_new_tokens repartits: cada worker genera una porció del pressupost
+ *         de tokens total, de manera que la feina es fa EN PARAL·LEL.
+ *   - El master rep totes les respostes parcials i selecciona la millor
+ *     (o les concatena si és mode "pipeline").
+ *
+ * Modes de particionament:
+ *   - 'speculative' (default): cada worker genera N tokens; el master tria el
+ *     fragment amb la puntuació de confiança més alta (longitud + coherència).
+ *   - 'beam': cada worker explora un beam diferent; el master fa el merge.
+ */
+function buildShards(prompt, workers, totalTokens = 120) {
+    const nWorkers = workers.size;
+    if (nWorkers === 0) return [];
+
+    const tokensPerWorker = Math.ceil(totalTokens / nWorkers);
+
+    const shards = [];
+    let i = 0;
+    for (const [pid, info] of workers) {
+        shards.push({
+            pid,
+            peer: info.peer,
+            workerName: info.workerName,
+            shard: {
+                shardIndex:    i,
+                totalShards:   nWorkers,
+                prompt,
+                max_new_tokens: tokensPerWorker,
+                // Seed únic per worker → exploració diversa de l'espai de tokens
+                temperature: parseFloat((0.6 + i * 0.1).toFixed(1)),
+                seed:        1000 + i * 37,
+            }
+        });
+        i++;
+    }
+    return shards;
+}
+
+/**
+ * Un cop el master té totes les respostes parcials, selecciona la millor.
+ * Criteri senzill: resposta més llarga i ben formada (sense artefactes de tail).
+ * En un sistema real aquí aniria un re-ranker o un voting scheme.
+ */
+function aggregateResults(results) {
+    if (results.length === 0) return '(sense resposta)';
+    if (results.length === 1) return results[0].result;
+
+    // Puntuació: longitud de caràcters − penalització per repeticions
+    function score(text) {
+        const words = text.trim().split(/\s+/);
+        const unique = new Set(words).size;
+        const repetitionRatio = unique / words.length; // 1 = cap repetició
+        return words.length * repetitionRatio;
+    }
+
+    const best = results.reduce((prev, curr) =>
+        score(curr.result) > score(prev.result) ? curr : prev
+    );
+
+    return best.result;
+}
+
 // =============================================================================
-// MASTER — Pure P2P server, Round Robin task dispatcher
+// MASTER — Orquestrador de Particionament Paral·lel
 // =============================================================================
 if (mode === 'master') {
-    console.log(`\n🚀 [MASTER] "${nomPC}" starting — pure server mode`);
-    console.log(`📡 Waiting for workers to connect...\n`);
+    console.log(`\n🚀 [MASTER] "${nomPC}" - Mode Paral·lel (P2P Shard)`);
+    console.log(`📡 Esperant workers... (Recorda: sudo systemctl stop firewalld)`);
 
-    // ── FIX 1: server:true, client:false → master never dials workers,
-    //           so workers can ONLY end up connected to the master, not to each other.
-    const swarm = new hyperswarm();
+    const workers = new Map(); // pid → { peer, workerName }
+    const swarm   = new hyperswarm();
     swarm.join(makeTopic(), { server: true, client: false });
-    swarm.on('error', (err) => {
-        if (err.code === 'ETIMEDOUT' || err.code === 'ECONNRESET') return;
-        console.error(`[SWARM] ${err.message}`);
-    });
 
-    // ── Worker registry ───────────────────────────────────────────────────────
-    // Map<pid, { peer, workerName, busy, activeTask: {taskId, prompt, retries} | null }>
-    const workers = new Map();
+    // Registre de jobs actius: jobId → { shards, collected, resolve, timer }
+    const activeJobs = new Map();
 
-    // ── Round Robin ──────────────────────────────────────────────────────────
-    let rrIndex = 0;
-
-    function pickWorker() {
-        const ids = [...workers.keys()];
-        if (!ids.length) return null;
-        for (let i = 0; i < ids.length; i++) {
-            const idx  = (rrIndex + i) % ids.length;
-            const id   = ids[idx];
-            const info = workers.get(id);
-            if (!info.busy) {
-                rrIndex = (idx + 1) % ids.length;
-                return { id, ...info };
-            }
-        }
-        return null;
-    }
-
-    // ── Task queue ───────────────────────────────────────────────────────────
-    const taskQueue = [];   // { taskId, prompt, retries }
-
-    function enqueueTask(taskId, prompt, retries = 0) {
-        taskQueue.push({ taskId, prompt, retries });
-        flushQueue();
-    }
-
-    function flushQueue() {
-        while (taskQueue.length > 0) {
-            const worker = pickWorker();
-            if (!worker) break;
-
-            const item      = taskQueue.shift();
-            const signature = signTask(item.taskId);
-
-            // Mark busy BEFORE writing so a racing 'close' event sees it
-            const info = workers.get(worker.id);
-            info.busy       = true;
-            info.activeTask = item;
-
-            try {
-                writeJSON(worker.peer, {
-                    type:      'ASSIGN_SHARD',
-                    subtaskId: item.taskId,
-                    prompt:    item.prompt,
-                    signature,
-                });
-                console.log(`➡️  [${item.taskId}] → "${info.workerName}" (attempt ${item.retries + 1})`);
-            } catch (writeErr) {
-                // Peer died mid-write — restore state and re-queue
-                console.warn(`⚠️  Write error for ${worker.id}: ${writeErr.message}. Re-queueing.`);
-                info.busy       = false;
-                info.activeTask = null;
-                taskQueue.unshift(item);
-            }
-        }
-    }
-
-    // ── stdin prompt loop ────────────────────────────────────────────────────
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-    let stdinStarted = false;
 
-    function askUser() {
-        rl.question('\n✍️  Prompt for the cluster: ', (input) => {
-            if (!input.trim()) return askUser();
-            const taskId = `task_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-            enqueueTask(taskId, input.trim());
-            askUser();                          // immediate — non-blocking
-        });
+    // ── Envia la feina repartida a tots els workers en paral·lel ──────────────
+    function dispatchParallel(prompt) {
+        if (workers.size === 0) {
+            console.log('\n⚠️  No hi ha workers connectats. Tasca ignorada.');
+            return;
+        }
+
+        const jobId  = `job_${Date.now()}`;
+        const shards = buildShards(prompt, workers);
+
+        console.log(`\n🔀 [${jobId}] Distribuint "${prompt.slice(0, 50)}..." entre ${shards.length} workers en paral·lel`);
+
+        const collected = [];
+
+        // Timeout de seguretat: si algun worker no respon en 60s, agrega igualment
+        const timer = setTimeout(() => {
+            if (activeJobs.has(jobId)) {
+                console.log(`\n⏰ [${jobId}] Timeout! Agregant ${collected.length}/${shards.length} respostes disponibles.`);
+                finalizeJob(jobId);
+            }
+        }, 60_000);
+
+        activeJobs.set(jobId, { shards, collected, timer, total: shards.length });
+
+        for (const s of shards) {
+            const subtaskId = `${jobId}_s${s.shard.shardIndex}`;
+            const sig       = signTask(subtaskId);
+
+            writeJSON(s.peer, {
+                type:      'ASSIGN_SHARD',
+                jobId,
+                subtaskId,
+                signature: sig,
+                shard:     s.shard,
+            });
+
+            console.log(`   👉 Shard ${s.shard.shardIndex}/${shards.length - 1} → "${s.workerName}" (temp=${s.shard.temperature}, tokens=${s.shard.max_new_tokens})`);
+        }
     }
 
-    // ── Connection handler ───────────────────────────────────────────────────
+    function finalizeJob(jobId) {
+        const job = activeJobs.get(jobId);
+        if (!job) return;
+        clearTimeout(job.timer);
+        activeJobs.delete(jobId);
+
+        const best = aggregateResults(job.collected);
+        console.log(`\n✅ [${jobId}] Resultat agregat (${job.collected.length} respostes):`);
+        console.log(`💬 IA: ${best}`);
+        console.log('\n✍️  Prompt: ');
+    }
+
+    // ── Bucle d'input ─────────────────────────────────────────────────────────
+    const startInput = () => {
+        rl.question('\n✍️  Prompt: ', (answer) => {
+            if (answer.trim()) dispatchParallel(answer.trim());
+            startInput();
+        });
+    };
+
+    startInput();
+
+    // ── Connexions P2P ────────────────────────────────────────────────────────
     swarm.on('connection', (peer) => {
         const pid = peerShortId(peer.remotePublicKey);
-        console.log(`[MASTER] Raw connection from ${pid}`);
 
-        peer.on('error', (err) => {
-            if (err.code === 'ETIMEDOUT' || err.code === 'ECONNRESET') return;
-            console.error(`[MASTER] Peer ${pid} error: ${err.message}`);
-        });
+        setTimeout(() => writeJSON(peer, { type: 'MASTER_HELLO', masterId: pid }), 200);
 
-        // ── FIX 2: Master identifies itself first.
-        //    Workers will NOT send NODE_CAPABILITIES until they receive this.
-        writeJSON(peer, { type: 'MASTER_HELLO', masterId: pid });
-
-        const parse = makeNDJSONParser((msg) => {
-
-            // ── Worker registration ──────────────────────────────────────────
+        peer.on('data', makeNDJSONParser((msg) => {
+            // Registre del worker
             if (msg.type === 'NODE_CAPABILITIES') {
-                if (workers.has(pid)) return;   // already registered (duplicate hello)
-
-                workers.set(pid, {
-                    peer,
-                    workerName: msg.workerName,
-                    busy:       false,
-                    activeTask: null,
-                });
-                console.log(`✅ [NODE] "${msg.workerName}" registered (${pid}). Cluster: ${workers.size} worker(s).`);
-
-                if (!stdinStarted) {
-                    stdinStarted = true;
-                    askUser();
-                }
-                flushQueue();
-                return;
+                workers.set(pid, { peer, workerName: msg.workerName });
+                console.log(`\n✅ [NODE] "${msg.workerName}" (${pid}) connectat.`);
+                console.log(`📊 Clúster actual: ${workers.size} nodes.`);
             }
 
-            // ── Task completion ──────────────────────────────────────────────
-            if (msg.type === 'EXECUTION_COMPLETE') {
-                const info = workers.get(pid);
-                if (!info) return;
+            // Recepció de resultat parcial
+            if (msg.type === 'SHARD_COMPLETE') {
+                const job = activeJobs.get(msg.jobId);
+                if (!job) return; // job ja tancat o timeout
 
+                // Verifica integritat
                 if (!verifyTask(msg.subtaskId, msg.signature ?? '')) {
-                    console.warn(`⚠️  Signature mismatch for ${msg.subtaskId} from ${pid}`);
+                    console.warn(`🚨 Signatura invàlida per ${msg.subtaskId}. Ignorant.`);
+                    return;
                 }
 
-                console.log(`\n📩 [RESULT] "${info.workerName}" → ${msg.result}`);
-                info.busy       = false;
-                info.activeTask = null;
-                flushQueue();
-                return;
-            }
+                job.collected.push({
+                    workerName: msg.workerName,
+                    shardIndex: msg.shardIndex,
+                    result:     msg.result,
+                });
 
-            // ── Worker reported inference failure ────────────────────────────
-            if (msg.type === 'EXECUTION_FAILED') {
-                const info = workers.get(pid);
-                if (!info) return;
+                console.log(`\n📩 Shard ${msg.shardIndex} rebut de "${msg.workerName}" (${job.collected.length}/${job.total})`);
 
-                console.error(`❌ Worker "${info.workerName}" failed task ${msg.subtaskId}: ${msg.error}`);
-                const failed = info.activeTask;
-                info.busy       = false;
-                info.activeTask = null;
-
-                if (failed && failed.retries < 3) {
-                    console.log(`🔁 Re-queueing ${failed.taskId} (attempt ${failed.retries + 2}/4)...`);
-                    enqueueTask(failed.taskId, failed.prompt, failed.retries + 1);
-                } else if (failed) {
-                    console.error(`💀 Task ${failed.taskId} permanently dropped after ${failed.retries + 1} attempts.`);
+                // Si tenim totes les respostes, agrega immediatament
+                if (job.collected.length >= job.total) {
+                    finalizeJob(msg.jobId);
                 }
             }
-        });
+        }));
 
-        peer.on('data', parse);
-
-        // ── FIX 3: On disconnect, re-queue the in-flight task ────────────────
         peer.on('close', () => {
-            const info = workers.get(pid);
-            if (info?.activeTask) {
-                const t = info.activeTask;
-                console.warn(`⚠️  "${info.workerName}" disconnected mid-task. Re-queueing ${t.taskId}...`);
-                enqueueTask(t.taskId, t.prompt, t.retries + 1);
-            }
             workers.delete(pid);
-            console.log(`❌ ${pid} gone. Active workers: ${workers.size}`);
-            if (workers.size > 0) flushQueue();
+            console.log(`\n❌ Node ${pid} desconnectat. Restants: ${workers.size}`);
         });
+
+        peer.on('error', () => {});
     });
 
 // =============================================================================
-// WORKER — Pure P2P client, SmolLM2 inference engine
+// WORKER — Motor d'IA (SmolLM2) amb suport de shards
 // =============================================================================
 } else {
-    // ── FIX 4: Include process.pid so two workers on the same host are unique ──
     const workerName = `${nomPC}:${process.pid}`;
-    console.log(`\n⚙️  [WORKER] "${workerName}" loading SmolLM2...`);
-
-    const modelID = 'HuggingFaceTB/SmolLM2-135M-Instruct';
+    console.log(`\n⚙️  [WORKER] "${workerName}" carregant SmolLM2...`);
 
     (async () => {
         try {
-            console.log(`🧠 Loading ${modelID}...`);
-            const generator = await pipeline('text-generation', modelID);
-            console.log('🚀 Model ready. Joining mesh and waiting for tasks...');
+            const generator = await pipeline('text-generation', 'HuggingFaceTB/SmolLM2-135M-Instruct');
+            console.log('🚀 IA LLESTA. Buscant el Master...');
 
-            // ── FIX 1 (worker side): server:false, client:true
-            //    Workers ONLY connect to announced servers (i.e., the master).
-            //    They never get paired with each other.
             const swarm = new hyperswarm();
             swarm.join(makeTopic(), { server: false, client: true });
-            swarm.on('error', (err) => {
-                if (err.code === 'ETIMEDOUT' || err.code === 'ECONNRESET') return;
-                console.error(`[SWARM] ${err.message}`);
-            });
 
             swarm.on('connection', (peer) => {
                 const pid = peerShortId(peer.remotePublicKey);
-                console.log(`[WORKER "${workerName}"] Connected to: ${pid}`);
-
-                peer.on('error', (err) => {
-                    if (err.code === 'ETIMEDOUT' || err.code === 'ECONNRESET') return;
-                    console.error(`[WORKER] Peer ${pid} error: ${err.message}`);
-                });
-
-                // ── FIX 2 (worker side): wait for MASTER_HELLO before registering.
-                //    If a non-master peer connects (shouldn't happen with pure-server
-                //    topology, but defensive), we simply ignore it.
                 let masterConfirmed = false;
 
                 const parse = makeNDJSONParser(async (msg) => {
-
-                    if (msg.type === 'MASTER_HELLO' && !masterConfirmed) {
+                    // 1. Identificació amb el Master
+                    if (msg.type === 'MASTER_HELLO') {
                         masterConfirmed = true;
-                        console.log(`[WORKER "${workerName}"] ✅ Master confirmed (${pid}). Announcing capabilities...`);
+                        console.log(`🔗 Connectat al Master (${pid}). Enviant capacitats...`);
                         writeJSON(peer, {
                             type:       'NODE_CAPABILITIES',
                             workerName,
@@ -330,64 +282,54 @@ if (mode === 'master') {
                         return;
                     }
 
-                    if (msg.type !== 'ASSIGN_SHARD') return;
-                    if (!masterConfirmed) {
-                        console.warn(`[WORKER] Received ASSIGN_SHARD before MASTER_HELLO — ignoring.`);
-                        return;
-                    }
+                    // 2. Processament del shard assignat
+                    if (msg.type === 'ASSIGN_SHARD' && masterConfirmed) {
+                        if (!verifyTask(msg.subtaskId, msg.signature)) {
+                            console.error('🚨 Signatura invàlida! Ignorant shard.');
+                            return;
+                        }
 
-                    // Verify task integrity
-                    if (!verifyTask(msg.subtaskId, msg.signature)) {
-                        console.warn(`⚠️  Rejected ${msg.subtaskId}: invalid signature.`);
-                        return;
-                    }
+                        const { shard, jobId, subtaskId } = msg;
+                        console.log(`\n🧠 Shard ${shard.shardIndex}/${shard.totalShards - 1} | temp=${shard.temperature} | tokens=${shard.max_new_tokens}`);
+                        console.log(`   Prompt: "${shard.prompt.slice(0, 60)}..."`);
 
-                    console.log(`\n[WORKER "${workerName}"] ▶ "${msg.prompt}"`);
+                        const chatPrompt = `<|im_start|>user\n${shard.prompt}<|im_end|>\n<|im_start|>assistant\n`;
 
-                    const chatPrompt =
-                        `<|im_start|>user\n${msg.prompt}<|im_end|>\n<|im_start|>assistant\n`;
+                        try {
+                            const output = await generator(chatPrompt, {
+                                max_new_tokens: shard.max_new_tokens,
+                                temperature:    shard.temperature,
+                                do_sample:      true,
+                                // seed no suportat per tots els backends; s'ignora si falla
+                            });
 
-                    try {
-                        const output = await generator(chatPrompt, {
-                            max_new_tokens: 80,
-                            temperature:    0.7,
-                            do_sample:      true,
-                        });
+                            const fullText = output[0].generated_text;
+                            const result   = (fullText.split('<|im_start|>assistant\n')[1] || fullText).trim();
 
-                        const fullText = output[0].generated_text;
-                        const result   = fullText.split('<|im_start|>assistant\n')[1] ?? fullText;
+                            writeJSON(peer, {
+                                type:       'SHARD_COMPLETE',
+                                jobId,
+                                subtaskId,
+                                shardIndex: shard.shardIndex,
+                                workerName,
+                                result,
+                                signature:  signTask(subtaskId),
+                            });
 
-                        writeJSON(peer, {
-                            type:       'EXECUTION_COMPLETE',
-                            subtaskId:  msg.subtaskId,
-                            workerName,
-                            result:     result.trim(),
-                            signature:  signTask(msg.subtaskId),
-                        });
-                        console.log(`[WORKER "${workerName}"] ✅ Done.`);
-
-                    } catch (inferenceErr) {
-                        console.error(`[WORKER "${workerName}"] ❌ Inference error: ${inferenceErr.message}`);
-                        writeJSON(peer, {
-                            type:       'EXECUTION_FAILED',
-                            subtaskId:  msg.subtaskId,
-                            workerName,
-                            error:      inferenceErr.message,
-                        });
+                            console.log(`✅ Shard ${shard.shardIndex} completat (${result.length} chars).`);
+                        } catch (err) {
+                            console.error(`❌ Error en la inferència del shard ${shard.shardIndex}:`, err.message);
+                        }
                     }
                 });
 
                 peer.on('data', parse);
-
-                peer.on('close', () => {
-                    // Hyperswarm auto-reconnects; 'connection' re-fires and
-                    // MASTER_HELLO exchange repeats automatically.
-                    console.log(`[WORKER "${workerName}"] Disconnected from ${pid}. Waiting for reconnect...`);
-                });
+                peer.on('close', () => console.log('⚠️ Connexió amb el Master perduda.'));
+                peer.on('error', () => {});
             });
 
         } catch (err) {
-            console.error(`❌ Failed to load model: ${err.message}`);
+            console.error(`❌ No s'ha pogut carregar el model: ${err.message}`);
             process.exit(1);
         }
     })();
