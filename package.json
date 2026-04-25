@@ -1,0 +1,10 @@
+{
+  "name": "p2p-ai-distributor",
+  "version": "1.0.0",
+  "type": "module",
+  "dependencies": {
+    "hyperswarm": "latest",
+    "b4a": "latest",
+    "@xenova/transformers": "latest"
+  }
+}
