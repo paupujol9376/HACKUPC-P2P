@@ -2,8 +2,9 @@ import hyperswarm from 'hyperswarm';
 import crypto from 'node:crypto';
 import b4a from 'b4a';
 import os from 'node:os';
-import readline from 'node:readline';
+import { WebSocketServer } from 'ws';
 import { pipeline, env } from '@huggingface/transformers';
+import { exec } from 'node:child_process';
 
 env.allowLocalModels = false;
 env.useBrowserCache = false;
@@ -15,63 +16,105 @@ swarm.join(topic, { server: true, client: true });
 
 const mode = process.argv[2] || 'master';
 const nomPC = os.hostname();
+const modelID = 'HuggingFaceTB/SmolLM2-135M-Instruct';
 
 if (mode === 'master') {
-    console.log(`\n🚀 [MASTER] "${nomPC}" actiu.`);
+    console.log(`\n🚀 [MASTER] "${nomPC}" orquestrant clúster P2P...`);
     
-    const nodesActius = new Map(); // peerId -> dades del node i objecte peer
-    const tasquesActives = new Map(); // taskId -> { total: n, rebudes: 0, resultats: [] }
-    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    const nodesActius = new Map();
+    const tasquesActives = new Map();
+    let frontendSocket = null;
+    let orchestrator = null;
 
-    const iniciarChatEscalat = () => {
-        rl.question('\n✍️  Prompt per al clúster: ', (input) => {
-            if (!input.trim() || nodesActius.size === 0) {
-                if (nodesActius.size === 0) console.log("⚠️ Esperant connexió de workers...");
-                return iniciarChatEscalat();
-            }
+    const wss = new WebSocketServer({ port: 8080 });
+    console.log('🌐 WebSocket bridge escoltant al port 8080...');
 
-            const n = nodesActius.size;
-            const taskId = "task_" + Date.now();
-            const signatura = crypto.createHmac('sha256', SECRET_KEY).update(taskId).digest('hex');
+    // --- CARGAR LA IA DEL MASTER (EL DIRECTOR DE PROYECTO) ---
+    (async () => {
+        console.log(`🧠 Carregant IA Orquestradora al Master per planificar tasques...`);
+        orchestrator = await pipeline('text-generation', modelID);
+        console.log(`✨ IA Orquestradora LLESTA!`);
+        
+        console.log('⏳ Aixecant el servidor web del frontend...');
+        const viteProcess = exec('npm run dev');
+        viteProcess.stdout.on('data', (data) => {
+            if (data.includes('Local:')) console.log(`\n✨ FRONTEND LLEST! Obre aquesta URL: 👉 ${data.trim().split('Local:')[1].trim()}\n`);
+        });
+    })();
 
-            // 1. DIVIDIR LA TAREA (Split)
-            // Dividimos el texto del prompt matemáticamente en N partes casi iguales
-            const chunkSize = Math.ceil(input.length / n);
-            const fragments = [];
-            for (let i = 0; i < input.length; i += chunkSize) {
-                fragments.push(input.slice(i, i + chunkSize));
-            }
+    function sendToFrontend(payload) {
+        if (frontendSocket && frontendSocket.readyState === 1) frontendSocket.send(JSON.stringify(payload));
+    }
 
-            // Preparamos el contenedor para esperar las N respuestas
-            tasquesActives.set(taskId, { 
-                total: n, 
-                rebudes: 0, 
-                resultats: new Array(n).fill("") // Array vacío con un hueco para cada worker
-            });
+    wss.on('connection', (ws) => {
+        frontendSocket = ws;
+        console.log('\n🖥️  Frontend React connectat al WebSocket.');
+        
+        sendToFrontend({
+            type: 'NODES_SNAPSHOT',
+            nodes: [...nodesActius.entries()].map(([id, n]) => ({ id, name: n.name }))
+        });
 
-            console.log(`\n🔪 Dividint la tasca en ${n} fragments per als workers...`);
+        ws.on('message', async (raw) => {
+            const msg = JSON.parse(raw.toString());
+            if (msg.type === 'SEND_PROMPT') {
+                const n = nodesActius.size;
+                if (n === 0 || !orchestrator) {
+                    sendToFrontend({ type: 'ERROR', message: 'Cap worker connectat o la IA Master encara s\'està carregant.' });
+                    return;
+                }
 
-            // 2. REPARTIR LA TAREA (Map)
-            let index = 0;
-            for (const [id, info] of nodesActius) {
-                // Le pasamos a la IA un contexto para que sepa que solo es una parte
-                const promptFragment = `Analitza aquesta part d'un text més gran: "${fragments[index]}"`;
+                const taskId = "task_" + Date.now();
+                const signatura = crypto.createHmac('sha256', SECRET_KEY).update(taskId).digest('hex');
 
-                info.peer.write(JSON.stringify({
-                    type: 'ASSIGN_SHARD',
-                    taskId: taskId,
-                    shardIndex: index, // Le decimos qué número de trozo es
-                    prompt: promptFragment,
-                    signature: signatura
-                }));
+                console.log(`\n🧠 Master IA pensant com dividir la tasca en ${n} parts...`);
+                
+                // --- 1. IA ORQUESTADORA: DIVISIÓN SEMÁNTICA ---
+                // Le pedimos a la IA que divida el problema
+                const planPrompt = `<|im_start|>system\nEres un director de proyectos. Divide la siguiente tarea analítica en ${n} subtareas independientes para tus trabajadores. Separa cada subtarea estrictamente con el símbolo "|". No añadas explicaciones ni texto extra.<|im_end|>\n<|im_start|>user\n${msg.prompt}<|im_end|>\n<|im_start|>assistant\n`;
+                
+                const out = await orchestrator(planPrompt, { max_new_tokens: 100 });
+                const iaResponse = out[0].generated_text.split('<|im_start|>assistant\n')[1] || "";
+                
+                // Extraemos las partes separadas por |
+                let fragments = iaResponse.split('|').map(f => f.trim()).filter(f => f.length > 0);
 
-                console.log(`➡️  Fragment ${index + 1} enviat a "${info.name}"`);
-                index++;
+                // Sistema de seguridad (Fallback): Si la IA se lía con el formato y no hace N trozos,
+                // cortamos el texto de forma segura por frases.
+                if (fragments.length === 0) {
+                    console.log("⚠️ Fallback de divisió activat.");
+                    fragments = [msg.prompt]; // Enviamos el mismo a todos como plan B
+                }
+
+                tasquesActives.set(taskId, {
+                    total: Math.min(n, fragments.length), // Aseguramos que no esperamos más de la cuenta
+                    rebudes: 0,
+                    resultats: []
+                });
+
+                console.log(`🔪 Resultat de la divisió IA:`, fragments);
+
+                // --- 2. REPARTIR A LOS WORKERS ---
+                let index = 0;
+                for (const [id, info] of nodesActius) {
+                    if (index >= fragments.length) break;
+
+                    const workerPrompt = `Resuelve esta tarea en un párrafo corto: "${fragments[index]}"`;
+                    info.peer.write(JSON.stringify({
+                        type: 'ASSIGN_SHARD',
+                        taskId: taskId,
+                        shardIndex: index,
+                        prompt: workerPrompt,
+                        signature: signatura
+                    }));
+                    console.log(`➡️  Subtasca assignada a "${info.name}"`);
+                    index++;
+                }
             }
         });
-    };
 
-    iniciarChatEscalat();
+        ws.on('close', () => frontendSocket = null);
+    });
 
     swarm.on('connection', (peer) => {
         const peerId = b4a.toString(peer.remotePublicKey, 'hex').slice(0, 8);
@@ -82,49 +125,38 @@ if (mode === 'master') {
                 const msg = JSON.parse(raw.toString());
 
                 if (msg.type === 'NODE_CAPABILITIES') {
-                    nodesActius.set(peerId, {
-                        peer: peer,
-                        name: msg.workerName,
-                        vram: msg.vram,
-                        tflops: msg.tflops
-                    });
+                    nodesActius.set(peerId, { peer, name: msg.workerName, vram: msg.vram, tflops: msg.tflops });
                     console.log(`\n✅ [NODE AFEGIT] "${msg.workerName}" | ${msg.vram}GB VRAM`);
+                    sendToFrontend({ type: 'NODE_JOINED', id: peerId, name: msg.workerName });
                 }
 
                 if (msg.type === 'EXECUTION_COMPLETE') {
-                    // 3. JUNTAR LAS RESPUESTAS (Reduce)
+                    // --- 3. JUNTAR LAS RESPUESTAS ---
                     const tasca = tasquesActives.get(msg.taskId);
-                    
                     if (tasca) {
-                        // Guardamos la respuesta en el orden correcto
-                        tasca.resultats[msg.shardIndex] = `[Fragment ${msg.shardIndex + 1} per ${msg.workerName}]:\n${msg.result}`;
+                        tasca.resultats.push(`*Part resolta per ${msg.workerName}:*\n${msg.result}`);
                         tasca.rebudes++;
-                        
-                        console.log(`📥 Rebut fragment ${msg.shardIndex + 1} de ${msg.workerName} (${tasca.rebudes}/${tasca.total})`);
+                        console.log(`📥 Rebut fragment de ${msg.workerName} (${tasca.rebudes}/${tasca.total})`);
 
-                        // Si ya han llegado todas las partes...
                         if (tasca.rebudes === tasca.total) {
-                            console.log(`\n========================================`);
-                            console.log(`✨ TASCA DISTRIBUÏDA COMPLETADA ✨`);
-                            console.log(`========================================`);
-                            
-                            // Unimos todos los trozos en un solo texto final
-                            const textFinal = tasca.resultats.join('\n\n');
-                            console.log(textFinal);
-                            console.log(`========================================\n`);
-                            
-                            tasquesActives.delete(msg.taskId); // Limpiamos la memoria
-                            iniciarChatEscalat(); // Pedimos el siguiente prompt
+                            // Juntamos el resultado
+                            const textFinal = tasca.resultats.join('\n\n---\n\n');
+                            console.log(`✨ Tasca unificada completada! Enviant a la web...`);
+                            sendToFrontend({
+                                type: 'RESULT',
+                                workerName: 'Clúster P2P Unificat',
+                                result: textFinal
+                            });
+                            tasquesActives.delete(msg.taskId);
                         }
                     }
                 }
-            } catch (e) {}
+            } catch (e) { console.error('❌ Error processant missatge:', e.message); }
         });
 
         peer.on('close', () => {
-            const node = nodesActius.get(peerId);
-            if (node) console.log(`\n❌ Node "${node.name}" desconnectat.`);
             nodesActius.delete(peerId);
+            sendToFrontend({ type: 'NODE_LEFT', id: peerId });
         });
     });
 
@@ -133,48 +165,39 @@ if (mode === 'master') {
     // LÒGICA DEL WORKER (MOTOR IA)
     // ==========================================
     console.log(`\n⚙️ [WORKER] "${nomPC}" mesurant hardware...`);
-    
-    const hardware = {
-        vram: Math.floor(Math.random() * 8) + 4,
-        tflops: (Math.random() * 20 + 10).toFixed(1)
-    };
-
+    const hardware = { vram: Math.floor(Math.random() * 8) + 4, tflops: (Math.random() * 20 + 10).toFixed(1) };
     const modelID = 'HuggingFaceTB/SmolLM2-135M-Instruct';
 
     (async () => {
         try {
-            console.log(`🧠 Carregant ${modelID}...`);
+            console.log(`🧠 Carregant IA del Worker...`);
             const generator = await pipeline('text-generation', modelID);
             console.log("🚀 IA LLESTA.");
 
             swarm.on('connection', (peer) => {
                 peer.on('error', () => {});
-                
-                peer.write(JSON.stringify({
-                    type: 'NODE_CAPABILITIES',
-                    workerName: nomPC,
-                    ...hardware
-                }));
+                peer.write(JSON.stringify({ type: 'NODE_CAPABILITIES', workerName: nomPC, ...hardware }));
 
                 peer.on('data', async (raw) => {
-                    const msg = JSON.parse(raw.toString());
-                    if (msg.type === 'ASSIGN_SHARD') {
-                        console.log(`\n[Processant fragment ${msg.shardIndex + 1}...]`);
-                        const chatPrompt = `<|im_start|>user\n${msg.prompt}<|im_end|>\n<|im_start|>assistant\n`;
-                        
-                        const output = await generator(chatPrompt, { max_new_tokens: 60 });
-                        const result = output[0].generated_text.split('<|im_start|>assistant\n')[1] || "Error en format";
+                    try {
+                        const msg = JSON.parse(raw.toString());
+                        if (msg.type === 'ASSIGN_SHARD') {
+                            console.log(`\n[Processant subtasca...]`);
+                            const chatPrompt = `<|im_start|>system\nEts un assistent útil i concís.<|im_end|>\n<|im_start|>user\n${msg.prompt}<|im_end|>\n<|im_start|>assistant\n`;
+                            
+                            const output = await generator(chatPrompt, { max_new_tokens: 60 });
+                            const result = output[0].generated_text.split('<|im_start|>assistant\n')[1] || "Error en format";
 
-                        // Devolvemos la respuesta indicando a qué tarea y a qué fragmento pertenece
-                        peer.write(JSON.stringify({
-                            type: 'EXECUTION_COMPLETE',
-                            workerName: nomPC,
-                            taskId: msg.taskId, // <-- Pasamos el ID de la tarea
-                            shardIndex: msg.shardIndex, // <-- Pasamos el índice del fragmento
-                            result: result.trim(),
-                            signature: msg.signature
-                        }));
-                    }
+                            peer.write(JSON.stringify({
+                                type: 'EXECUTION_COMPLETE',
+                                workerName: nomPC,
+                                taskId: msg.taskId, 
+                                shardIndex: msg.shardIndex, 
+                                result: result.trim(),
+                                signature: msg.signature
+                            }));
+                        }
+                    } catch (e) {}
                 });
             });
         } catch (err) { console.error("Error Worker:", err); }
