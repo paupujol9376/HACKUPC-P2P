@@ -48,3 +48,8 @@ Any device on the network can be configured as a worker node:
 git clone [https://github.com/your-repo/tether-ai.git](https://github.com/your-repo/tether-ai.git)
 cd tether-ai
 npm install
+
+### How to use it:
+1. node small.js master
+2. npx vite
+3. (From other nodes) node small.js worker
