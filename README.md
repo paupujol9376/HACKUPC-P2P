@@ -49,7 +49,7 @@ git clone [https://github.com/your-repo/tether-ai.git](https://github.com/your-r
 cd tether-ai
 npm install
 
-### How to use it:
+# How to run it:
 1. node small.js master
 2. npx vite
 3. (From other nodes) node small.js worker
